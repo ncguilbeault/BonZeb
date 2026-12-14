@@ -30,9 +30,9 @@ namespace BonZeb
         }
 
         private int distTailBase;
-        private SearchArc tailBaseArc;
+        private EllipticalArc tailBaseArc;
         [Description("Distance between the eyes and the tail trunk in number of pixels. Only used for the EyeTracking method and Centroid method.")]
-        public int DistTailBase { get => distTailBase; set { distTailBase = value > 0 ? value : 0; tailBaseArc = new SearchArc(distTailBase, 360); } }
+        public int DistTailBase { get => distTailBase; set { distTailBase = value > 0 ? value : 0; tailBaseArc = new EllipticalArc(distTailBase, distTailBase, 360); } }
 
         private double headingDirection;
         [Description("Angle of heading direction in degrees. If value is -1, no heading direction will be used. Otherwise, the heading direction supplied will seed the tail tracking search algorithm.")]
@@ -43,13 +43,17 @@ namespace BonZeb
         public int NumTailSegments { get => numTailSegments; set => numTailSegments = value > 0 ? value : 0; }
 
         private int distTailPoints;
-        private SearchArc tailPointArc;
+        private EllipticalArc tailPointArc;
         [Description("Distance between tail points in number of pixels. Value must be greater than or equal to 5.")]
-        public int DistTailPoints { get => distTailPoints; set { distTailPoints = value > 5 ? value : 5; tailPointArc = new SearchArc(distTailPoints, rangeTailPointAngles); } }
+        public int DistTailPoints { get => distTailPoints; set { distTailPoints = value > 5 ? value : 5; tailPointArc = new EllipticalArc(distTailPoints, searchAxisRatio * distTailPoints, rangeTailPointAngles); } }
 
         private double rangeTailPointAngles;
-        [Description("Range of angles in degrees for searching for points along the arc of the previous point and radius of the distance between tail points. The arc is centered on the direction of the previous tail segment.")]
-        public double RangeTailPointAngles { get => rangeTailPointAngles; set { rangeTailPointAngles = value < 0 ? 0 : value > 360 ? 360 : value; tailPointArc = new SearchArc(distTailPoints, rangeTailPointAngles); } }
+        [Description("Range of angles in degrees for searching for points along the arc of the previous point and radius of the distance between tail points. The arc is centered on the direction of the previous tail segment, and a tail segment turns from the previous one by at most half of the range.")]
+        public double RangeTailPointAngles { get => rangeTailPointAngles; set { rangeTailPointAngles = value < 0 ? 0 : value > 360 ? 360 : value; tailPointArc = new EllipticalArc(distTailPoints, searchAxisRatio * distTailPoints, rangeTailPointAngles); } }
+
+        private double searchAxisRatio = 1;
+        [Description("Ratio of the semi-axis of the search arc along the normal to the previous tail segment to its semi-axis along the previous tail segment, which is the distance between tail points. A value of 1 searches on a circle, a larger value searches on an ellipse that is wider across the tail, and positive infinity searches on a straight line across the tail. The arc is the part of the ellipse within the range of angles, so the range of angles limits how far to each side the search reaches. The tail point is placed in the direction of the position found on the arc, at the distance between tail points from the previous point, so it differs from the position found wherever the arc departs from the circle of that distance. Positive infinity with a range of angles of 180 degrees or more searches on the circle.")]
+        public double SearchAxisRatio { get => searchAxisRatio; set { searchAxisRatio = value > 0 ? value : 1; tailPointArc = new EllipticalArc(distTailPoints, searchAxisRatio * distTailPoints, rangeTailPointAngles); } }
 
         [Description("Method to use when searching for comparing pixel values. Darkest searches for darkest pixels in image whereas brightest searches for brightest pixels.")]
         public PixelSearchMethod PixelSearchMethod { get; set; }
@@ -162,8 +166,8 @@ namespace BonZeb
             {
                 return new Point2f[] { new Point2f(float.NaN, float.NaN) };
             }
-            SearchArc baseArc = tailBaseArc;
-            SearchArc pointArc = tailPointArc;
+            EllipticalArc baseArc = tailBaseArc;
+            EllipticalArc pointArc = tailPointArc;
             double[] values = new double[Math.Max(baseArc.Count, pointArc.Count)];
             Point2f[] points = new Point2f[numTailSegments + 2];
             points[0] = centroid;
@@ -185,7 +189,7 @@ namespace BonZeb
             return points;
         }
 
-        private Point2f FindTailBase(SearchArc arc, Point2f centroid, RawImageData image, double[] values)
+        private Point2f FindTailBase(EllipticalArc arc, Point2f centroid, RawImageData image, double[] values)
         {
             // Function that returns the tail base, either at the heading direction from the centroid or at the brightest or darkest position on the circle around the centroid.
             if (headingDirection == NoHeadingDirection)
@@ -194,7 +198,7 @@ namespace BonZeb
                 return tailBase;
             }
             double heading = Utilities.ConvertDegreesToRadians(headingDirection);
-            return arc.GetPoint(centroid, 1, 0, heading);
+            return arc.ProjectOntoCircle(centroid, 1, 0, heading);
         }
 
         private static void GetDirection(Point2f from, Point2f to, out double directionX, out double directionY)
@@ -215,11 +219,12 @@ namespace BonZeb
             }
         }
 
-        private bool FindPointOnArc(SearchArc arc, Point2f origin, double directionX, double directionY, TailPointCalculationMethod method, bool applyThreshold, RawImageData image, double[] values, out Point2f point)
+        private bool FindPointOnArc(EllipticalArc arc, Point2f origin, double directionX, double directionY, TailPointCalculationMethod method, bool applyThreshold, RawImageData image, double[] values, out Point2f point)
         {
-            /*Function that finds the point on an arc around an origin that best matches the tail.
+            /*Function that finds the point around an origin that best matches the tail along an arc.
             The arc is centered on the given unit direction and sampled with bilinear interpolation of the image.
             The position along the arc is fractional, so the point returned is not limited to pixel positions.
+            The position found is projected radially onto the circle of the tangent semi-axis of the arc around the origin, so the point returned is in the direction of the position found and at the same distance from the origin for every position.
             Returns false when the contrast along the arc is below the tail tip contrast threshold or gives no weight to any sample.*/
 
             int count = arc.Count;
@@ -228,7 +233,7 @@ namespace BonZeb
 
             for (int i = 0; i < count; i++)
             {
-                arc.GetOffset(arc.Cos[i], arc.Sin[i], directionX, directionY, out double offsetX, out double offsetY);
+                arc.GetSampleOffset(i, directionX, directionY, out double offsetX, out double offsetY);
                 double value = Interpolate(image, origin.X + offsetX, origin.Y + offsetY);
                 values[i] = value;
                 minValue = Math.Min(value, minValue);
@@ -256,7 +261,7 @@ namespace BonZeb
                 position = method == TailPointCalculationMethod.CenterOfMass ? FindCenterOfMass(values, count, totalWeight) : FindWeightedMedian(values, count, totalWeight);
             }
 
-            point = arc.GetPoint(origin, directionX, directionY, arc.GetAngle(position));
+            point = arc.ProjectOntoCircle(origin, directionX, directionY, arc.GetParameter(position));
             return true;
         }
 
@@ -344,67 +349,108 @@ namespace BonZeb
             return (1 - fractionY) * upper + fractionY * lower;
         }
 
-        private sealed class SearchArc
+        private sealed class EllipticalArc
         {
-            /*Class that holds the angles sampled along an arc of a circle, measured from the direction the arc is centered on.
-            Samples are evenly spaced, symmetric about that direction and no further apart than the maximum sample spacing.
-            A range of 360 degrees gives a closed circle, on which the first and last samples are neighbors.*/
+            /*Class that holds the samples along an arc of an ellipse centered on an origin.
+            The ellipse has one semi-axis along the direction the arc is centered on, the tangent, and one along the normal to it. The longer of the two is the semi-major axis, and equal semi-axes give a circle.
+            The position at an eccentric angle is the tangent semi-axis times the cosine of the angle along the tangent, and the normal semi-axis times the sine of the angle along the normal. The polar angle of a position is its direction from the origin, and equals the eccentric angle only on a circle or on a semi-axis.
+            The arc is the part of the ellipse at polar angles within half of the range to each side of the tangent. Samples are evenly spaced in eccentric angle, symmetric about the tangent and no further apart than the maximum sample spacing.
+            A range of 360 degrees gives a closed curve, on which the first and last samples are neighbors.
+            An infinite normal semi-axis gives the straight line along the normal at the distance of the tangent semi-axis from the origin, on which samples are evenly spaced in distance along the normal. The line is unbounded for a range of 180 degrees or more, which gives a circle instead.
+            The parameter of a position is its eccentric angle on an ellipse and its distance along the normal on a line.*/
 
             private const double MaxSampleSpacing = 1;
 
-            public double Radius { get; }
+            private readonly double[] samplesTangent;
+            private readonly double[] samplesNormal;
+
+            public double TangentSemiAxis { get; }
+            public double NormalSemiAxis { get; }
             public double Start { get; }
             public double Step { get; }
             public bool Closed { get; }
-            public double[] Cos { get; }
-            public double[] Sin { get; }
-            public int Count => Cos.Length;
+            public int Count => samplesTangent.Length;
 
-            public SearchArc(double radius, double rangeDegrees)
+            public EllipticalArc(double tangentSemiAxis, double normalSemiAxis, double rangeDegrees)
             {
-                double range = Utilities.ConvertDegreesToRadians(rangeDegrees);
+                double halfRange = Utilities.ConvertDegreesToRadians(rangeDegrees) / 2;
                 int count = 1;
-                Radius = radius;
-                if (radius > 0 && rangeDegrees >= 360)
+                TangentSemiAxis = tangentSemiAxis;
+                NormalSemiAxis = normalSemiAxis > 0 && !(double.IsPositiveInfinity(normalSemiAxis) && rangeDegrees >= 180) ? normalSemiAxis : tangentSemiAxis;
+                if (tangentSemiAxis > 0 && rangeDegrees >= 360)
                 {
-                    count = Math.Max(1, (int)Math.Ceiling(2 * Math.PI * radius / MaxSampleSpacing));
+                    count = Math.Max(1, (int)Math.Ceiling(2 * Math.PI * Math.Max(TangentSemiAxis, NormalSemiAxis) / MaxSampleSpacing));
                     Start = -Math.PI;
                     Step = 2 * Math.PI / count;
                     Closed = true;
                 }
-                else if (radius > 0 && range > 0)
+                else if (tangentSemiAxis > 0 && halfRange > 0)
                 {
-                    count = Math.Max(2, (int)Math.Ceiling(radius * range / MaxSampleSpacing) + 1);
-                    Start = -range / 2;
-                    Step = range / (count - 1);
+                    double end, length;
+                    if (double.IsPositiveInfinity(NormalSemiAxis))
+                    {
+                        end = TangentSemiAxis * Math.Tan(halfRange);
+                        length = 2 * end;
+                    }
+                    else
+                    {
+                        end = NormalSemiAxis == TangentSemiAxis ? halfRange : Math.Atan2(TangentSemiAxis * Math.Sin(halfRange), NormalSemiAxis * Math.Cos(halfRange));
+                        length = 2 * end * Math.Max(TangentSemiAxis, NormalSemiAxis);
+                    }
+                    count = Math.Max(2, (int)Math.Ceiling(length / MaxSampleSpacing) + 1);
+                    Start = -end;
+                    Step = 2 * end / (count - 1);
                 }
-                Cos = new double[count];
-                Sin = new double[count];
+                samplesTangent = new double[count];
+                samplesNormal = new double[count];
                 for (int i = 0; i < count; i++)
                 {
-                    Cos[i] = Math.Cos(GetAngle(i));
-                    Sin[i] = Math.Sin(GetAngle(i));
+                    GetPosition(GetParameter(i), out samplesTangent[i], out samplesNormal[i]);
                 }
             }
 
-            public double GetAngle(double position)
+            public double GetParameter(double sampleIndex)
             {
-                // Function that returns the angle at a fractional sample index.
-                return Start + position * Step;
+                // Function that returns the parameter of the position at a fractional sample index.
+                return Start + sampleIndex * Step;
             }
 
-            public void GetOffset(double cos, double sin, double directionX, double directionY, out double offsetX, out double offsetY)
+            public void GetSampleOffset(int index, double directionX, double directionY, out double offsetX, out double offsetY)
             {
-                // Function that returns the offset from the center of the arc to the point at an angle from the given unit direction.
-                offsetX = Radius * (directionX * cos - directionY * sin);
-                offsetY = Radius * (directionY * cos + directionX * sin);
+                // Function that returns the offset in the image from the origin to a sample, for an arc centered on the given unit direction.
+                Rotate(samplesTangent[index], samplesNormal[index], directionX, directionY, out offsetX, out offsetY);
             }
 
-            public Point2f GetPoint(Point2f origin, double directionX, double directionY, double angle)
+            public Point2f ProjectOntoCircle(Point2f origin, double directionX, double directionY, double parameter)
             {
-                // Function that returns the point on an arc around the origin at an angle from the given unit direction.
-                GetOffset(Math.Cos(angle), Math.Sin(angle), directionX, directionY, out double offsetX, out double offsetY);
+                // Function that returns the radial projection of the position at a parameter onto the circle of the tangent semi-axis around the origin. The arc is centered on the given unit direction.
+                GetPosition(parameter, out double tangent, out double normal);
+                double distance = Math.Sqrt(tangent * tangent + normal * normal);
+                double scale = distance > 0 ? TangentSemiAxis / distance : 0;
+                Rotate(scale * tangent, scale * normal, directionX, directionY, out double offsetX, out double offsetY);
                 return new Point2f((float)(origin.X + offsetX), (float)(origin.Y + offsetY));
+            }
+
+            private void GetPosition(double parameter, out double tangent, out double normal)
+            {
+                // Function that returns the position at a parameter, as distances from the origin along the tangent and along the normal.
+                if (double.IsPositiveInfinity(NormalSemiAxis))
+                {
+                    tangent = TangentSemiAxis;
+                    normal = parameter;
+                }
+                else
+                {
+                    tangent = TangentSemiAxis * Math.Cos(parameter);
+                    normal = NormalSemiAxis * Math.Sin(parameter);
+                }
+            }
+
+            private static void Rotate(double tangent, double normal, double directionX, double directionY, out double offsetX, out double offsetY)
+            {
+                // Function that converts distances along a unit tangent direction and along its normal into an offset in the image.
+                offsetX = directionX * tangent - directionY * normal;
+                offsetY = directionY * tangent + directionX * normal;
             }
         }
     }
