@@ -58,6 +58,7 @@ namespace BonZeb
             return new Point2f((float)(point.X * Math.Cos(angle) - point.Y * Math.Sin(angle)), (float)(point.X * Math.Sin(angle) + point.Y * Math.Cos(angle)));
         }
 
+        [Obsolete("This method is not used by the library and will be removed in a future release.")]
         public static Point2f[] GeneratePointsArray(int radius)
         {
             // Function that generates an array of points that lie on the circumference of a circle with a given radius and an origin at 0,0.
